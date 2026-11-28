@@ -1,289 +1,385 @@
-import { useRef, useState, useMemo, useEffect } from 'react';
-import { ChevronLeft, ChevronRight, ImageIcon } from 'lucide-react';
-import { categories, galleryImages, getAllImages, type CategoryId, type GalleryItem } from '../data/gallery';
+import { useState, useMemo, useEffect, useCallback, useRef } from 'react';
+import { createPortal } from 'react-dom';
+import {
+  ChevronLeft,
+  ChevronRight,
+  Maximize2,
+  X,
+  ImageIcon,
+} from 'lucide-react';
+import {
+  categories,
+  galleryImages,
+  getAllImages,
+  type CategoryId,
+  type GalleryItem,
+} from '../data/gallery';
 
-// ==========================================
-// Grupo de imagens (repetido 3x para loop)
-// ==========================================
-const GalleryGroup = ({ images }: { images: GalleryItem[] }) => (
-  <div style={{ display: 'flex', gap: '24px', flexShrink: 0, paddingRight: '24px' }}>
-    {images.map((item, idx) => (
-      <div key={idx} className={`gallery-card ${item.isWide ? 'gallery-card--wide' : ''}`}>
-        <img
-          src={item.src}
-          alt={`Galeria ${idx + 1}`}
-          loading="lazy"
-          className="gallery-card__img"
-        />
-        <div className="gallery-card__gradient" />
-      </div>
-    ))}
-  </div>
-);
+const BATCH_SIZE = 24;
 
-// ==========================================
-// Placeholder para categoria sem fotos
-// ==========================================
 const EmptyCategory = ({ label }: { label: string }) => (
-  <div
-    className="glass"
-    style={{
-      display: 'flex',
-      flexDirection: 'column',
-      alignItems: 'center',
-      justifyContent: 'center',
-      gap: '16px',
-      padding: '64px 24px',
-      borderRadius: '24px',
-      color: 'var(--color-text-muted)',
-      minHeight: '350px',
-    }}
-  >
-    <ImageIcon size={64} strokeWidth={1} style={{ opacity: 0.3 }} />
-    <p style={{ fontSize: 'var(--font-size-lg)', fontWeight: 600 }}>
-      Fotos de <strong style={{ color: 'var(--color-text)' }}>{label}</strong> em breve!
+  <div className="glass gallery-empty">
+    <ImageIcon size={56} strokeWidth={1.2} />
+    <p className="gallery-empty__title">
+      Fotos de <strong>{label}</strong> em breve!
     </p>
-    <p style={{ fontSize: 'var(--font-size-sm)' }}>
-      Estamos preparando esse conteúdo especial.
-    </p>
+    <p className="gallery-empty__desc">Estamos preparando esse conteúdo especial.</p>
   </div>
 );
 
-// ==========================================
-// GALERIA PRINCIPAL
-// ==========================================
 const Gallery = () => {
   const [activeTab, setActiveTab] = useState<CategoryId>('todas');
-  const containerRef = useRef<HTMLDivElement>(null);
-  const [isHovered, setIsHovered] = useState(false);
-
-  // Drag to Scroll State
+  const [renderedCount, setRenderedCount] = useState(BATCH_SIZE);
+  const [scrollProgress, setScrollProgress] = useState(0);
+  const [canScrollPrev, setCanScrollPrev] = useState(false);
+  const [canScrollNext, setCanScrollNext] = useState(true);
   const [isDragging, setIsDragging] = useState(false);
-  const [startX, setStartX] = useState(0);
-  const [scrollLeft, setScrollLeft] = useState(0);
+  const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
 
-  // Imagens filtradas pela tab ativa
-  const filteredImages = useMemo(() => {
-    if (activeTab === 'todas') return getAllImages();
+  const trackRef = useRef<HTMLDivElement>(null);
+  const dragState = useRef({
+    isDown: false,
+    startX: 0,
+    startScrollLeft: 0,
+    hasMoved: false,
+  });
+  const touchStartX = useRef<number | null>(null);
+
+  const allTabImages = useMemo(() => getAllImages(), []);
+
+  const getCountForTab = (id: CategoryId) => {
+    if (id === 'todas') return allTabImages.length;
+    return (galleryImages[id] ?? []).length;
+  };
+
+  const filteredImages: GalleryItem[] = useMemo(() => {
+    if (activeTab === 'todas') return allTabImages;
     return galleryImages[activeTab] ?? [];
-  }, [activeTab]);
+  }, [activeTab, allTabImages]);
 
-  // Garante que cada grupo tenha fotos suficientes para preencher a largura de tela com folga,
-  // permitindo rolagem infinita contínua em ambas as direções sem interrupção
-  const displayImages = useMemo(() => {
-    if (filteredImages.length === 0) return [];
-    let list = [...filteredImages];
-    while (list.length < 6) {
-      list = [...list, ...filteredImages];
+  // Renderização progressiva sob demanda no carrossel (suporta 200+ fotos sem pesar o DOM inicial)
+  const mountedImages = useMemo(
+    () => filteredImages.slice(0, renderedCount),
+    [filteredImages, renderedCount]
+  );
+
+  const updateScrollMetrics = useCallback(() => {
+    const el = trackRef.current;
+    if (!el) return;
+
+    const maxScroll = el.scrollWidth - el.clientWidth;
+    if (maxScroll <= 2) {
+      setScrollProgress(100);
+      setCanScrollPrev(false);
+      setCanScrollNext(renderedCount < filteredImages.length);
+      return;
     }
-    return list;
-  }, [filteredImages]);
 
-  const activeCategory = categories.find((c) => c.id === activeTab)!;
+    const ratio = Math.min(1, Math.max(0, el.scrollLeft / maxScroll));
+    setScrollProgress(ratio * 100);
+    setCanScrollPrev(el.scrollLeft > 6);
+    setCanScrollNext(el.scrollLeft < maxScroll - 6 || renderedCount < filteredImages.length);
 
-  // Reposiciona no início do Grupo 2 (centro) sempre que a categoria for alterada
+    // Quando chega a 65% do trilho atual, libera mais um lote automaticamente
+    if (ratio > 0.65 && renderedCount < filteredImages.length) {
+      setRenderedCount((prev) => Math.min(filteredImages.length, prev + BATCH_SIZE));
+    }
+  }, [filteredImages.length, renderedCount]);
+
   useEffect(() => {
-    const container = containerRef.current;
-    if (!container) return;
-    const groupWidth = container.scrollWidth / 3;
-    if (groupWidth > 0) {
-      container.scrollLeft = groupWidth;
+    const el = trackRef.current;
+    if (el) {
+      el.scrollLeft = 0;
     }
-  }, [activeTab, displayImages]);
+    updateScrollMetrics();
+  }, [activeTab, updateScrollMetrics]);
 
-  const handleScroll = () => {
-    const container = containerRef.current;
-    if (!container) return;
-    const groupWidth = container.scrollWidth / 3;
-    if (groupWidth <= 0) return;
+  useEffect(() => {
+    updateScrollMetrics();
+    window.addEventListener('resize', updateScrollMetrics);
+    return () => window.removeEventListener('resize', updateScrollMetrics);
+  }, [mountedImages.length, updateScrollMetrics]);
 
-    // Se avançou além do Grupo 2 para o Grupo 3, reposiciona imperceptivelmente de volta para o Grupo 2
-    if (container.scrollLeft >= groupWidth * 2) {
-      container.scrollLeft -= groupWidth;
-      if (isDragging) {
-        setScrollLeft((prev) => prev - groupWidth);
-      }
+  const handleTabChange = (id: CategoryId) => {
+    setActiveTab(id);
+    setRenderedCount(BATCH_SIZE);
+    setLightboxIndex(null);
+  };
+
+  const scrollByPage = (direction: -1 | 1) => {
+    const el = trackRef.current;
+    if (!el) return;
+
+    if (direction === 1 && renderedCount < filteredImages.length) {
+      setRenderedCount((prev) => Math.min(filteredImages.length, prev + BATCH_SIZE));
     }
-    // Se recuou além do início do Grupo 2 para o Grupo 1, avança imperceptivelmente para o Grupo 2
-    else if (container.scrollLeft <= 5) {
-      container.scrollLeft += groupWidth;
-      if (isDragging) {
-        setScrollLeft((prev) => prev + groupWidth);
+
+    const maxScroll = el.scrollWidth - el.clientWidth;
+    // Se já estiver no fim e clicar avançar, volta ao início suavemente
+    if (direction === 1 && el.scrollLeft >= maxScroll - 8 && renderedCount >= filteredImages.length) {
+      el.scrollTo({ left: 0, behavior: 'smooth' });
+      return;
+    }
+    // Se estiver no início e clicar voltar, vai para o final carregado
+    if (direction === -1 && el.scrollLeft <= 8) {
+      el.scrollTo({ left: maxScroll, behavior: 'smooth' });
+      return;
+    }
+
+    const step = Math.max(260, el.clientWidth * 0.85);
+    el.scrollBy({ left: direction * step, behavior: 'smooth' });
+  };
+
+  // Drag-to-scroll inteligente no desktop (diferencia arraste de clique para não bloquear o Lightbox)
+  const handleMouseDown = (e: React.MouseEvent) => {
+    const el = trackRef.current;
+    if (!el || e.button !== 0) return;
+    dragState.current = {
+      isDown: true,
+      startX: e.clientX,
+      startScrollLeft: el.scrollLeft,
+      hasMoved: false,
+    };
+  };
+
+  const handleMouseMove = (e: React.MouseEvent) => {
+    const el = trackRef.current;
+    if (!el || !dragState.current.isDown) return;
+
+    const dx = e.clientX - dragState.current.startX;
+    if (Math.abs(dx) > 6) {
+      if (!dragState.current.hasMoved) {
+        dragState.current.hasMoved = true;
+        setIsDragging(true);
       }
+      e.preventDefault();
+      el.scrollLeft = dragState.current.startScrollLeft - dx * 1.3;
     }
   };
 
-  const startDragging = (e: React.MouseEvent) => {
-    if (!containerRef.current) return;
-    setIsDragging(true);
-    setStartX(e.pageX - containerRef.current.offsetLeft);
-    setScrollLeft(containerRef.current.scrollLeft);
-  };
-
-  const stopDragging = () => {
+  const handleMouseUpOrLeave = () => {
+    if (!dragState.current.isDown) return;
+    dragState.current.isDown = false;
     setIsDragging(false);
   };
 
-  const onDrag = (e: React.MouseEvent) => {
-    if (!isDragging || !containerRef.current) return;
-    e.preventDefault();
-    const x = e.pageX - containerRef.current.offsetLeft;
-    const walk = (x - startX) * 1.5;
-    containerRef.current.scrollLeft = scrollLeft - walk;
-    handleScroll();
-  };
-
-  const startTouch = (e: React.TouchEvent) => {
-    if (!containerRef.current) return;
-    setIsDragging(true);
-    setStartX(e.touches[0].pageX - containerRef.current.offsetLeft);
-    setScrollLeft(containerRef.current.scrollLeft);
-  };
-
-  const onTouch = (e: React.TouchEvent) => {
-    if (!isDragging || !containerRef.current) return;
-    const x = e.touches[0].pageX - containerRef.current.offsetLeft;
-    const walk = (x - startX) * 1.2;
-    containerRef.current.scrollLeft = scrollLeft - walk;
-    handleScroll();
-  };
-
-  const scrollManual = (amount: number) => {
-    const container = containerRef.current;
-    if (!container) return;
-    const groupWidth = container.scrollWidth / 3;
-    if (groupWidth <= 0) return;
-
-    // Se for rolar para direita e estiver muito próximo do limite do Grupo 2:
-    if (amount > 0 && container.scrollLeft >= groupWidth * 1.8) {
-      container.scrollLeft -= groupWidth;
+  const handleCardClick = (idx: number) => {
+    if (dragState.current.hasMoved) {
+      dragState.current.hasMoved = false;
+      return;
     }
-    // Se for rolar para esquerda e estiver muito próximo do início do Grupo 2:
-    else if (amount < 0 && container.scrollLeft <= groupWidth * 0.2) {
-      container.scrollLeft += groupWidth;
-    }
-
-    container.scrollBy({ left: amount, behavior: 'smooth' });
+    setLightboxIndex(idx);
   };
 
-  const hasImages = displayImages.length > 0;
+  const closeLightbox = useCallback(() => {
+    setLightboxIndex(null);
+  }, []);
+
+  const goPrev = useCallback(() => {
+    setLightboxIndex((prev) => {
+      if (prev === null || filteredImages.length === 0) return null;
+      return (prev - 1 + filteredImages.length) % filteredImages.length;
+    });
+  }, [filteredImages.length]);
+
+  const goNext = useCallback(() => {
+    setLightboxIndex((prev) => {
+      if (prev === null || filteredImages.length === 0) return null;
+      return (prev + 1) % filteredImages.length;
+    });
+  }, [filteredImages.length]);
+
+  // Bloqueio de rolagem do body e atalhos de teclado (Esc, <-, ->)
+  useEffect(() => {
+    if (lightboxIndex === null) return;
+
+    const previousOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') closeLightbox();
+      else if (e.key === 'ArrowLeft') goPrev();
+      else if (e.key === 'ArrowRight') goNext();
+    };
+
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.body.style.overflow = previousOverflow;
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [lightboxIndex, closeLightbox, goPrev, goNext]);
+
+  const handleLightboxTouchStart = (e: React.TouchEvent) => {
+    touchStartX.current = e.touches[0].clientX;
+  };
+
+  const handleLightboxTouchEnd = (e: React.TouchEvent) => {
+    if (touchStartX.current === null) return;
+    const deltaX = e.changedTouches[0].clientX - touchStartX.current;
+    if (Math.abs(deltaX) > 45) {
+      if (deltaX < 0) goNext();
+      else goPrev();
+    }
+    touchStartX.current = null;
+  };
+
+  const activeCategory = categories.find((c) => c.id === activeTab)!;
+  const activePhoto = lightboxIndex !== null ? filteredImages[lightboxIndex] : null;
+  const useSingleRow = filteredImages.length <= 4;
 
   return (
-    <section id="galeria" className="section" style={{ background: 'transparent' }}>
-      <div className="container" style={{ position: 'relative' }}>
+    <section id="galeria" className="section">
+      <div className="container">
         <div className="section-title">
-          <h2>Galeria</h2>
+          <span className="section-kicker">DENTRO DO TATAME E DO RINGUE</span>
+          <h2>Galeria de Treinos</h2>
+          <p className="section-subtitle">
+            Arraste para o lado para explorar • Clique em qualquer foto para ampliar
+          </p>
         </div>
 
-        {/* ---- Tabs de Filtro ---- */}
-        <div className="gallery-tabs" role="tablist">
-          {categories.map((cat) => (
-            <button
-              key={cat.id}
-              role="tab"
-              aria-selected={activeTab === cat.id}
-              className={`gallery-tab ${activeTab === cat.id ? 'gallery-tab--active' : ''}`}
-              style={{
-                '--tab-color': cat.color,
-                '--tab-glow': cat.glow,
-              } as React.CSSProperties}
-              onClick={() => setActiveTab(cat.id)}
-            >
-              {cat.label}
-            </button>
-          ))}
+        {/* Abas de Filtro */}
+        <div className="gallery-tabs" role="tablist" aria-label="Filtrar fotos por modalidade">
+          {categories.map((cat) => {
+            const count = getCountForTab(cat.id);
+            const isActive = activeTab === cat.id;
+            return (
+              <button
+                key={cat.id}
+                role="tab"
+                aria-selected={isActive}
+                className={`gallery-tab ${isActive ? 'gallery-tab--active' : ''}`}
+                style={
+                  {
+                    '--tab-color': cat.color,
+                    '--tab-glow': cat.glow,
+                  } as React.CSSProperties
+                }
+                onClick={() => handleTabChange(cat.id)}
+              >
+                <span>{cat.label}</span>
+                <span className="gallery-tab__count">{count}</span>
+              </button>
+            );
+          })}
         </div>
 
-        {/* ---- Conteúdo: Carrossel ou Placeholder ---- */}
-        {hasImages ? (
-          <div
-            style={{ position: 'relative', width: '100%', marginTop: '24px' }}
-            onMouseEnter={() => setIsHovered(true)}
-            onMouseLeave={() => setIsHovered(false)}
-          >
-            {/* Botão Voltar */}
-            <button
-              onClick={() => scrollManual(-400)}
-              className="gallery-arrow gallery-arrow--left"
-              style={{ opacity: isHovered ? 1 : 0 }}
-              aria-label="Rolar para esquerda"
-            >
-              <ChevronLeft size={30} />
-            </button>
+        {/* Carrossel Horizontal de Quadrados 1:1 (Mural Duplo de Altura Fixa) */}
+        {mountedImages.length > 0 ? (
+          <div className="gallery-carousel">
+            <div className="gallery-carousel__viewport">
+              <button
+                type="button"
+                className="gallery-carousel__arrow gallery-carousel__arrow--prev"
+                onClick={() => scrollByPage(-1)}
+                aria-label="Rolar galeria para a esquerda"
+                title="Anterior"
+              >
+                <ChevronLeft size={26} />
+              </button>
 
-            {/* Fita Arrastável */}
-            <div
-              className="marquee-container"
-              ref={containerRef}
-              key={activeTab}
-              style={{
-                display: 'flex',
-                overflowX: 'auto',
-                scrollbarWidth: 'none',
-                msOverflowStyle: 'none',
-                padding: '10px 0',
-                cursor: isDragging ? 'grabbing' : 'grab',
-              }}
-              onMouseDown={startDragging}
-              onMouseUp={stopDragging}
-              onMouseLeave={stopDragging}
-              onMouseMove={onDrag}
-              onTouchStart={startTouch}
-              onTouchMove={onTouch}
-              onTouchEnd={stopDragging}
-              onScroll={handleScroll}
-            >
-              <GalleryGroup images={displayImages} />
-              <GalleryGroup images={displayImages} />
-              <GalleryGroup images={displayImages} />
+              <div
+                ref={trackRef}
+                className={`gallery-track ${useSingleRow ? 'gallery-track--single' : ''} ${
+                  isDragging ? 'gallery-track--dragging' : ''
+                }`}
+                onScroll={updateScrollMetrics}
+                onMouseDown={handleMouseDown}
+                onMouseMove={handleMouseMove}
+                onMouseUp={handleMouseUpOrLeave}
+                onMouseLeave={handleMouseUpOrLeave}
+              >
+                {mountedImages.map((item, idx) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    className="gallery-square"
+                    style={{ '--square-accent': item.categoryColor } as React.CSSProperties}
+                    onClick={() => handleCardClick(idx)}
+                    aria-label={`Ampliar foto ${idx + 1} de ${item.categoryLabel}`}
+                  >
+                    <img
+                      src={item.src}
+                      alt={`${item.categoryLabel} — Petri Escola de Lutas (${idx + 1})`}
+                      loading="lazy"
+                      decoding="async"
+                      draggable={false}
+                      className="gallery-square__img"
+                    />
+                    <div className="gallery-square__overlay">
+                      <span className="gallery-square__badge">{item.categoryLabel}</span>
+                      <span className="gallery-square__zoom" aria-hidden="true">
+                        <Maximize2 size={17} />
+                      </span>
+                    </div>
+                  </button>
+                ))}
+              </div>
+
+              <button
+                type="button"
+                className="gallery-carousel__arrow gallery-carousel__arrow--next"
+                onClick={() => scrollByPage(1)}
+                aria-label="Rolar galeria para a direita"
+                title="Próximo"
+              >
+                <ChevronRight size={26} />
+              </button>
             </div>
 
-            {/* Botão Avançar */}
-            <button
-              onClick={() => scrollManual(400)}
-              className="gallery-arrow gallery-arrow--right"
-              style={{ opacity: isHovered ? 1 : 0 }}
-              aria-label="Rolar para direita"
-            >
-              <ChevronRight size={30} />
-            </button>
+            {/* Barra de Controle & Progresso Tático */}
+            <div className="gallery-carousel__hud">
+              <div className="gallery-carousel__progress" aria-hidden="true">
+                <div
+                  className="gallery-carousel__progress-fill"
+                  style={{ width: `${Math.max(12, scrollProgress)}%` }}
+                />
+              </div>
+
+              <div className="gallery-carousel__controls">
+                <span className="gallery-carousel__status">
+                  <strong>{filteredImages.length}</strong> fotos na categoria
+                </span>
+                <div className="gallery-carousel__mini-btns">
+                  <button
+                    type="button"
+                    className="gallery-carousel__mini-btn"
+                    onClick={() => scrollByPage(-1)}
+                    disabled={!canScrollPrev && scrollProgress <= 2}
+                    aria-label="Bloco anterior"
+                  >
+                    <ChevronLeft size={18} />
+                  </button>
+                  <button
+                    type="button"
+                    className="gallery-carousel__mini-btn"
+                    onClick={() => scrollByPage(1)}
+                    disabled={!canScrollNext && filteredImages.length <= 8}
+                    aria-label="Próximo bloco"
+                  >
+                    <ChevronRight size={18} />
+                  </button>
+                </div>
+              </div>
+            </div>
           </div>
         ) : (
-          <div style={{ marginTop: '24px' }}>
-            <EmptyCategory label={activeCategory.label} />
-          </div>
+          <EmptyCategory label={activeCategory.label} />
         )}
 
-        {/* ---- Rodapé: Instagram ---- */}
-        <div style={{ display: 'flex', justifyContent: 'center', marginTop: '48px' }}>
+        {/* Faixa Oficial do Instagram */}
+        <div className="gallery-insta-wrap">
           <a
             href="https://www.instagram.com/petri_escoladelutas/"
             target="_blank"
             rel="noopener noreferrer"
-            className="reviews__google-badge glass"
-            style={{
-              cursor: 'pointer',
-              padding: '8px 24px',
-              borderRadius: '30px',
-              transition: 'transform 0.3s',
-              textDecoration: 'none',
-              color: 'inherit',
-            }}
-            onMouseOver={(e) => (e.currentTarget.style.transform = 'scale(1.05)')}
-            onMouseOut={(e) => (e.currentTarget.style.transform = 'scale(1)')}
+            className="gallery-insta-btn glass"
           >
-            <div
-              className="reviews__google-icon"
-              style={{
-                background:
-                  'linear-gradient(45deg, #f09433 0%, #e6683c 25%, #dc2743 50%, #cc2366 75%, #bc1888 100%)',
-                padding: '6px',
-              }}
-            >
+            <span className="gallery-insta-btn__icon" aria-hidden="true">
               <svg
                 xmlns="http://www.w3.org/2000/svg"
-                width="24"
-                height="24"
+                width="20"
+                height="20"
                 viewBox="0 0 24 24"
                 fill="none"
                 stroke="white"
@@ -295,13 +391,95 @@ const Gallery = () => {
                 <path d="M16 11.37A4 4 0 1 1 12.63 8 4 4 0 0 1 16 11.37z" />
                 <line x1="17.5" x2="17.51" y1="6.5" y2="6.5" />
               </svg>
-            </div>
-            <span style={{ fontWeight: 'bold', fontSize: '1.1rem', letterSpacing: '0.05em' }}>
-              @petri_escoladelutas
+            </span>
+            <span className="gallery-insta-btn__text">
+              Acompanhe os treinos diários em <strong>@petri_escoladelutas</strong>
             </span>
           </a>
         </div>
       </div>
+
+      {/* Lightbox Modal em Tela Cheia (Portal) */}
+      {activePhoto &&
+        lightboxIndex !== null &&
+        createPortal(
+          <div
+            className="lightbox"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Visualização da foto em tela cheia"
+            onClick={closeLightbox}
+            onTouchStart={handleLightboxTouchStart}
+            onTouchEnd={handleLightboxTouchEnd}
+          >
+            {/* Barra Superior HUD */}
+            <div className="lightbox__topbar" onClick={(e) => e.stopPropagation()}>
+              <div className="lightbox__meta">
+                <span
+                  className="lightbox__category"
+                  style={{ '--cat-color': activePhoto.categoryColor } as React.CSSProperties}
+                >
+                  {activePhoto.categoryLabel}
+                </span>
+                <span className="lightbox__counter">
+                  {String(lightboxIndex + 1).padStart(2, '0')} /{' '}
+                  {String(filteredImages.length).padStart(2, '0')}
+                </span>
+              </div>
+
+              <button
+                type="button"
+                className="lightbox__close"
+                onClick={closeLightbox}
+                aria-label="Fechar foto (Esc)"
+              >
+                <span>Fechar</span>
+                <X size={22} />
+              </button>
+            </div>
+
+            {/* Navegação Anterior */}
+            {filteredImages.length > 1 && (
+              <button
+                type="button"
+                className="lightbox__nav lightbox__nav--prev"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  goPrev();
+                }}
+                aria-label="Foto anterior"
+              >
+                <ChevronLeft size={30} />
+              </button>
+            )}
+
+            {/* Imagem Completa Sem Cortes */}
+            <figure className="lightbox__stage" onClick={(e) => e.stopPropagation()}>
+              <img
+                key={activePhoto.id}
+                src={activePhoto.src}
+                alt={`${activePhoto.categoryLabel} — Foto ${lightboxIndex + 1}`}
+                className="lightbox__img"
+              />
+            </figure>
+
+            {/* Navegação Próxima */}
+            {filteredImages.length > 1 && (
+              <button
+                type="button"
+                className="lightbox__nav lightbox__nav--next"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  goNext();
+                }}
+                aria-label="Próxima foto"
+              >
+                <ChevronRight size={30} />
+              </button>
+            )}
+          </div>,
+          document.body
+        )}
     </section>
   );
 };
